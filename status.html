@@ -292,6 +292,7 @@ function App(){
     {id:"stock",label:"Stock"},
     {id:"ventas",label:"Ventas"},
     {id:"costos",label:"Costos"},
+    {id:"kiab",label:"KIAB"},
   ];
 
   return(
@@ -324,6 +325,7 @@ function App(){
         {view==="stock"&&<ViewStock stockUni={stockUni} data={data}/>}
         {view==="ventas"&&<ViewVentas data={data}/>}
         {view==="costos"&&<ViewCostos data={data} blue={blue} tcActual={tcActual}/>}
+        {view==="kiab"&&<ViewKIAB data={data} tcActual={tcActual}/>}
       </div>
     </div>
   );
@@ -911,6 +913,211 @@ function ViewDashboard({data,stockUni,lastUpdate,setView,blue}){
 }
 
 
+// ═══════════════════════════════════════════════════════════════════════
+// KIAB · vista de solo lectura para la temporada
+// ═══════════════════════════════════════════════════════════════════════
+// Muestra UNICAMENTE la operacion: cobros, gastos y ganancia. El porcentaje
+// de Eliel y sus retiros NO se muestran acá: son de su liquidacion personal
+// y viven solo en el index.
+const KIAB_TIPOS_ST=["FOB","Oficialización","Flete","Operativo","Oficina","Otro"];
+function kiabUSD_st(m){
+  const u=Number(m&&m.montoUSD);
+  if(isFinite(u)&&u!==0)return u;
+  const monto=Number((m&&m.monto)||0);
+  if(!monto)return 0;
+  if((m&&m.moneda)==="USD")return monto;
+  const tc=Number((m&&m.tc)||0);
+  return tc>0?monto/tc:0;
+}
+function kiabMovs_st(data,clave,tempId){
+  const l=(data&&data.kiab&&data.kiab[clave])||[];
+  return tempId?l.filter(m=>m.temporadaId===tempId):l;
+}
+// Resultado de la operacion. Sin miParte ni retirado: no se calculan.
+function kiabOperacion_st(data,temp){
+  if(!temp)return null;
+  const costos=kiabMovs_st(data,"costos",temp.id);
+  const cobros=kiabMovs_st(data,"cobros",temp.id);
+  const costosUSD=costos.reduce((a,m)=>a+kiabUSD_st(m),0);
+  const cobrosUSD=cobros.reduce((a,m)=>a+kiabUSD_st(m),0);
+  const porTipo={};
+  for(const t of KIAB_TIPOS_ST)porTipo[t]=0;
+  for(const m of costos){const t=KIAB_TIPOS_ST.includes(m.tipo)?m.tipo:"Otro";porTipo[t]+=kiabUSD_st(m);}
+  return {costosUSD,cobrosUSD,ganancia:cobrosUSD-costosUSD,porTipo,
+          nCostos:costos.length,nCobros:cobros.length,costos,cobros};
+}
+
+function ViewKIAB({data,tcActual}){
+  const temporadas=(data&&data.kiab&&data.kiab.temporadas)||[];
+  const [sel,setSel]=useState(null);
+  const [tab,setTab]=useState("resumen");
+  const temp=temporadas.find(t=>t.id===sel)
+          || temporadas.find(t=>t.estado!=="cerrada")
+          || temporadas[temporadas.length-1] || null;
+  const op=kiabOperacion_st(data,temp);
+
+  if(!temp){
+    return (
+      <div style={{textAlign:"center",padding:"3rem 1rem",color:"var(--text-secondary)"}}>
+        <div style={{fontSize:34,marginBottom:10,opacity:.5}}>⚓</div>
+        <div style={{fontSize:14}}>Todavía no hay ninguna temporada abierta.</div>
+      </div>
+    );
+  }
+
+  const C=({label,value,sub,tone})=>(
+    <div style={{
+      background:tone==="green"?"var(--bg-tint-green)":tone==="red"?"var(--bg-tint-red)":"var(--bg-card)",
+      border:"var(--border-sm) solid "+(tone==="green"?"var(--border-success)":tone==="red"?"var(--border-danger)":"var(--border-card)"),
+      borderRadius:"var(--r-lg)",padding:"14px 16px"}}>
+      <div style={{fontSize:10,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em",
+        color:tone==="green"?"var(--text-success)":tone==="red"?"var(--text-danger)":"var(--text-secondary)",
+        marginBottom:6}}>{label}</div>
+      <div style={{fontSize:20,fontWeight:700,letterSpacing:"-.02em",
+        color:tone==="green"?"var(--text-success)":tone==="red"?"var(--text-danger)":"var(--text-primary)"}}>{value}</div>
+      {sub&&<div style={{fontSize:11,color:"var(--text-secondary)",marginTop:3}}>{sub}</div>}
+    </div>
+  );
+
+  const lista=tab==="gastos"?op.costos:tab==="cobros"?op.cobros:null;
+  const movs=lista?[...lista].sort((a,b)=>String(b.fecha||"").localeCompare(String(a.fecha||""))):[];
+
+  return(
+    <div>
+      <div style={{display:"flex",alignItems:"flex-start",justifyContent:"space-between",gap:12,flexWrap:"wrap",marginBottom:16}}>
+        <div>
+          <div style={{fontSize:18,fontWeight:700,letterSpacing:"-.02em"}}>{temp.nombre}</div>
+          <div style={{fontSize:12,color:"var(--text-secondary)",marginTop:3}}>
+            {temp.desde}{temp.hasta?" → "+temp.hasta:""}
+            {temp.estado==="cerrada"&&<span style={{color:"var(--text-warning)",fontWeight:600}}> · cerrada</span>}
+          </div>
+        </div>
+        {temporadas.length>1&&(
+          <select value={temp.id} onChange={e=>setSel(e.target.value)}
+            style={{fontSize:12,padding:"7px 10px",borderRadius:"var(--r-md)",
+              border:"var(--border-sm) solid var(--border-input)",background:"var(--bg-input)",color:"var(--text-primary)"}}>
+            {temporadas.map(t=><option key={t.id} value={t.id}>{t.nombre}</option>)}
+          </select>
+        )}
+      </div>
+
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:10,marginBottom:18}}>
+        <C label="Cobrado a clientes" value={fmtUSD(op.cobrosUSD)} sub={op.nCobros+" movimiento(s)"}/>
+        <C label="Gastos totales"     value={fmtUSD(op.costosUSD)} sub={op.nCostos+" movimiento(s)"}/>
+        <C label="Resultado" value={fmtUSD(op.ganancia)} tone={op.ganancia>=0?"green":"red"}
+           sub={"≈ $"+fmt(Math.round(op.ganancia*tcActual))+" al blue de hoy"}/>
+      </div>
+
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:14}}>
+        {[["resumen","Resumen"],["gastos","Gastos"],["cobros","Cobros"]].map(([id,label])=>(
+          <button key={id} onClick={()=>setTab(id)} style={{fontSize:13,padding:"7px 15px",borderRadius:"var(--r-pill)",
+            cursor:"pointer",fontWeight:tab===id?600:400,
+            border:tab===id?"none":"var(--border-sm) solid var(--border-card)",
+            background:tab===id?"var(--text-primary)":"transparent",
+            color:tab===id?"var(--bg-base)":"var(--text-primary)"}}>{label}</button>
+        ))}
+      </div>
+
+      {tab==="resumen"&&(
+        <div style={{background:"var(--bg-card)",border:"var(--border-sm) solid var(--border-card)",
+          borderRadius:"var(--r-lg)",padding:16}}>
+          <div style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em",
+            color:"var(--text-secondary)",marginBottom:12}}>Gastos por tipo</div>
+          {op.costosUSD===0
+            ? <div style={{fontSize:13,color:"var(--text-secondary)"}}>Sin gastos cargados.</div>
+            : KIAB_TIPOS_ST.filter(t=>op.porTipo[t]>0).map(t=>(
+                <div key={t} style={{marginBottom:10}}>
+                  <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:4}}>
+                    <span>{t}</span>
+                    <span style={{fontVariantNumeric:"tabular-nums",color:"var(--text-secondary)"}}>
+                      {fmtUSD(op.porTipo[t])} · {Math.round(op.porTipo[t]/op.costosUSD*100)}%
+                    </span>
+                  </div>
+                  <div style={{height:5,borderRadius:3,background:"var(--border-card)",overflow:"hidden"}}>
+                    <div style={{height:"100%",width:(op.porTipo[t]/op.costosUSD*100)+"%",background:"var(--text-danger)",borderRadius:3}}/>
+                  </div>
+                </div>
+              ))}
+          <div style={{marginTop:16,paddingTop:14,borderTop:"var(--border-sm) solid var(--border-card)",
+            fontSize:12,color:"var(--text-secondary)",lineHeight:1.6}}>
+            Cobros {fmtUSD(op.cobrosUSD)} − gastos {fmtUSD(op.costosUSD)} = <b style={{color:op.ganancia>=0?"var(--text-success)":"var(--text-danger)"}}>{fmtUSD(op.ganancia)}</b>.
+            <div style={{marginTop:6,opacity:.8}}>Cada movimiento se convirtió a dólares con la cotización del día en que se cargó.</div>
+          </div>
+        </div>
+      )}
+
+      {lista&&(
+        <div>
+          {!movs.length&&<div style={{fontSize:13,color:"var(--text-secondary)",padding:"18px 0"}}>Sin movimientos.</div>}
+          {movs.map(m=>(
+            <div key={m.id} style={{display:"flex",alignItems:"center",gap:10,padding:"11px 13px",marginBottom:7,
+              background:"var(--bg-card)",border:"var(--border-sm) solid var(--border-card)",borderRadius:"var(--r-md)"}}>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:13,fontWeight:600,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                  {m.concepto||m.cliente||m.tipo||"—"}
+                </div>
+                <div style={{fontSize:11,color:"var(--text-secondary)",marginTop:2}}>
+                  {m.fecha}{m.tipo?" · "+m.tipo:""}{m.moneda==="ARS"?" · TC $"+fmt(m.tc):""}
+                </div>
+              </div>
+              <div style={{textAlign:"right",whiteSpace:"nowrap"}}>
+                <div style={{fontSize:13,fontWeight:600,fontVariantNumeric:"tabular-nums"}}>
+                  {m.moneda==="USD"?fmtUSD(m.monto):"$"+fmt(m.monto)}
+                </div>
+                <div style={{fontSize:11,color:"var(--text-secondary)"}}>{fmtUSD(kiabUSD_st(m))}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── LOTE DE PAPEL · seguimiento de unidades, sin importes ──────────────
+// Oni ve qué papel entró al acuerdo y cómo se va agotando. El 30% que le
+// corresponde a Eliel no se calcula ni se muestra en esta pantalla.
+function PanelLotePapel({data}){
+  const lote=data&&data.loteCompensacion;
+  if(!lote||!Array.isArray(lote.items)||!lote.items.length)return null;
+  const filas=lote.items.map(i=>{
+    const vend=(data.ventas||[])
+      .filter(v=>v.contId===i.contId&&v.articulo===i.articulo&&String(v.fecha||"")>=String(lote.fecha))
+      .reduce((a,v)=>a+Number(v.cantidad||0),0);
+    return {...i,vendidas:vend,restantes:Math.max(0,i.cantidad-vend)};
+  });
+  const tot=filas.reduce((a,f)=>a+f.cantidad,0);
+  const vend=filas.reduce((a,f)=>a+f.vendidas,0);
+  const pct=tot>0?Math.round(vend/tot*100):0;
+  return (
+    <div style={{background:"var(--bg-card)",border:"var(--border-sm) solid var(--border-card)",
+      borderRadius:"var(--r-lg)",padding:16,marginBottom:16}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",gap:10,flexWrap:"wrap",marginBottom:10}}>
+        <div style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em",color:"var(--text-secondary)"}}>
+          Lote de papel · acuerdo del {lote.fecha}
+        </div>
+        <div style={{fontSize:12,color:"var(--text-secondary)",fontVariantNumeric:"tabular-nums"}}>
+          {vend.toLocaleString("es-AR")} de {tot.toLocaleString("es-AR")} unidades · {pct}%
+        </div>
+      </div>
+      <div style={{height:6,borderRadius:3,background:"var(--border-card)",overflow:"hidden",marginBottom:14}}>
+        <div style={{height:"100%",width:pct+"%",background:"var(--text-success)",borderRadius:3}}/>
+      </div>
+      {filas.map((f,k)=>(
+        <div key={k} style={{display:"flex",justifyContent:"space-between",gap:10,fontSize:12,
+          padding:"7px 0",borderBottom:k<filas.length-1?"var(--border-sm) solid var(--border-card)":"none"}}>
+          <span style={{minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+            <b>{f.articulo}</b> <span style={{color:"var(--text-secondary)"}}>· {f.contNombre}</span>
+          </span>
+          <span style={{whiteSpace:"nowrap",color:"var(--text-secondary)",fontVariantNumeric:"tabular-nums"}}>
+            quedan {f.restantes.toLocaleString("es-AR")} / {f.cantidad.toLocaleString("es-AR")}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ViewStock({stockUni,data}){
   const [tab,setTab]=React.useState("general");
   const deps=getDepositos(data);
@@ -981,6 +1188,7 @@ function ViewStock({stockUni,data}){
 
   return(
     <div>
+      <PanelLotePapel data={data}/>
       {faltantes.length>0&&(
         <div style={{background:"var(--bg-tint-red)",border:"0.5px solid var(--border-danger)",borderRadius:"var(--r-lg)",padding:"12px 15px",marginBottom:14}}>
           <div style={{fontSize:11.5,fontWeight:700,color:"var(--text-danger)",marginBottom:7}}>
