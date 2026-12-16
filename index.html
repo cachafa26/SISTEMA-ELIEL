@@ -11,7 +11,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="light-content"/>
   <meta name="apple-mobile-web-app-title" content="Eliel"/>
   <title>Sistema Eliel</title>
-  <!-- v6.3.0 · 2026-10-08 -->
+  <!-- v7.0.0 · 2026-12-16 -->
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"/>
   <meta http-equiv="Pragma" content="no-cache"/>
   <meta http-equiv="Expires" content="0"/>
@@ -633,7 +633,7 @@
   <div id="loading">
     <div class="spin"></div>
     <div class="brand">Sistema Eliel</div>
-    <p style="font-size:10px;color:rgba(255,255,255,0.3);z-index:1;margin-top:-8px">v6.3.0</p>
+    <p style="font-size:10px;color:rgba(255,255,255,0.3);z-index:1;margin-top:-8px">v7.0.0</p>
     <p id="msg">Iniciando…</p>
   </div>
   <div id="err">
@@ -1087,7 +1087,7 @@ window.SC_SYSTEM_PROMPT="Sos el asesor estrat\u00e9gico de Super Coating para El
 
   <script id="src" type="text/raw">
 // ── CONSTANTES ────────────────────────────────────────────────────────────
-const APP_VERSION = "v6.3.0";
+const APP_VERSION = "v7.0.0";
 const APP_BUILD   = "2026-07-02";
 
 // ── SC Reporte PDF ─────────────────────────────────────────────────
@@ -1514,6 +1514,7 @@ const EMPTY = {
   articulosCustom:[],
   depositos:[{id:"ezeiza",nombre:"Ezeiza",esDefault:true},{id:"once",nombre:"Once"}],
   traslados:[],
+  kiab:{temporadas:[],costos:[],cobros:[],retiros:[]},
   _v:11
 };
 
@@ -1532,6 +1533,7 @@ function countRecords(d){
   n+=((d.bh&&d.bh.despachos)||[]).length+((d.bh&&d.bh.cobros)||[]).length;
   n+=((d.dj&&d.dj.eventos)||[]).length+((d.dj&&d.dj.presupuestos)||[]).length;
   n+=((d.fin&&d.fin.gastos)||[]).length+((d.fin&&d.fin.fx)||[]).length+((d.fin&&d.fin.deudas)||[]).length;
+  n+=((d.kiab&&d.kiab.costos)||[]).length+((d.kiab&&d.kiab.cobros)||[]).length+((d.kiab&&d.kiab.retiros)||[]).length;
   return n;
 }
 
@@ -1547,6 +1549,7 @@ function normalizePayload(remote){
     bh:  {...EMPTY.bh,  ...(remote.bh||{})},
     dj:  {...EMPTY.dj,  ...(remote.dj||{})},
     fin: {...EMPTY.fin, ...(remote.fin||{})},
+    kiab:{...EMPTY.kiab, ...(remote.kiab||{})},
     depositos: (remote.depositos&&remote.depositos.length)?remote.depositos:EMPTY.depositos,
     traslados: remote.traslados||[],
     articulosCustom: remote.articulosCustom||[],
@@ -1598,7 +1601,8 @@ function backupLocal(d){
 const MERGE_PATHS=[["contenedores"],["ventas"],["pagos"],["retiros"],["despachos"],
   ["traslados"],["depositos"],["bh","despachos"],["bh","cobros"],
   ["dj","eventos"],["dj","presupuestos"],
-  ["fin","gastos"],["fin","fx"],["fin","deudas"]];
+  ["fin","gastos"],["fin","fx"],["fin","deudas"],
+  ["kiab","temporadas"],["kiab","costos"],["kiab","cobros"],["kiab","retiros"]];
 function _get(o,path){ let c=o; for(const k of path){ c=(c||{})[k]; } return c; }
 function _set(o,path,val){
   let c=o;
@@ -1674,6 +1678,45 @@ function cobradoUSD(v,pagos){
 function stockDisp(contId,artNombre,ventas){
   return(ventas||[]).filter(v=>v.contId===contId&&v.articulo===artNombre).reduce((a,v)=>a+Number(v.cantidad),0);
 }
+// ── LOTE DE COMPENSACIÓN · papel en stock al corte, 30% sobre la VENTA ──
+// Acuerdo de diciembre 2026: el papel que YA estaba en stock fisico al corte
+// paga 30% del total FACTURADO, no 30% del margen. Solo papel (la tinta sigue
+// con el esquema de siempre) y solo lo que ya habia arribado: los contenedores
+// que lleguen despues quedan con el esquema viejo.
+// Por eso el lote se CONGELA una sola vez y se guarda en los datos. Si se
+// recalculara "lo que hay en stock hoy" cada vez, el papel que arribe mas
+// adelante se colaria solo adentro del acuerdo.
+const LOTE_PCT=0.30;
+function esTintaArt(n){ return String(n||"").toUpperCase().includes("TINTA"); }
+function esPapelArt(n){ return !!n && !esTintaArt(n); }
+
+// Snapshot: papel con stock fisico > 0 al ARRANQUE del dia del corte, asi las
+// ventas de ese mismo dia quedan adentro del lote.
+function armarLoteCompensacion(data,corte){
+  const items=[];
+  for(const c of (data.contenedores||[])){
+    if(c.estado==="pedido")continue;          // todavia en el agua: no entra
+    for(const art of (c.articulos||[])){
+      if(!esPapelArt(art.nombre))continue;    // la tinta queda afuera
+      const vendidoAntes=(data.ventas||[])
+        .filter(v=>v.contId===c.id&&v.articulo===art.nombre&&String(v.fecha||"")<corte)
+        .reduce((a,v)=>a+Number(v.cantidad||0),0);
+      const restante=Number(art.cantidad||0)-vendidoAntes;
+      if(restante>0)items.push({contId:c.id,contNombre:c.nombre||c.id,articulo:art.nombre,cantidad:restante});
+    }
+  }
+  return {fecha:corte,pct:LOTE_PCT,items,creado:new Date().toISOString()};
+}
+function enLote(lote,contId,articulo){
+  if(!lote||!Array.isArray(lote.items))return null;
+  return lote.items.find(i=>i.contId===contId&&i.articulo===articulo)||null;
+}
+// Una venta la paga el lote si es de un articulo congelado y se hizo desde el corte.
+function ventaDeLote(lote,v){
+  if(!lote||!lote.fecha)return false;
+  return String(v.fecha||"")>=String(lote.fecha)&&!!enLote(lote,v.contId,v.articulo);
+}
+
 // ── STOCK POR DEPÓSITO ──────────────────────────────────────────
 function getDepositos(data){
   const d=(data&&data.depositos)||[];
@@ -1929,12 +1972,21 @@ function FiltroFechas({desde,setDesde,hasta,setHasta}){
 }
 
 // ── BH TRADE HELPERS ──────────────────────────────────────────────────────
-function bhSueldoMes(despachosMes, mes){
+// El fijo mensual de BH se devenga hasta DICIEMBRE 2026 inclusive. Desde enero
+// 2027 la operacion nueva pasa a KIAB (20% de la ganancia) y en BH queda solo
+// la comision por contenedor de lo que todavia esta en el agua.
+const BH_BASE_ANIO=2026, BH_BASE_MES=11;   // diciembre 2026 = ultimo mes con fijo
+function bhBaseVigente(mes,anio){
+  const a=Number(anio||new Date().getFullYear());
+  return (a*12+Number(mes||0)) <= (BH_BASE_ANIO*12+BH_BASE_MES);
+}
+function bhSueldoMes(despachosMes, mes, anio){
   const total=despachosMes.reduce((a,d)=>a+d.total,0);
-  const base=160000;
-  const esAguinaldo=mes===5||mes===11;
+  const vigente=bhBaseVigente(mes,anio);
+  const base=vigente?160000:0;
+  const esAguinaldo=vigente&&(mes===5||mes===11);
   const aguinaldoMonto=esAguinaldo?base*0.5:0; // aguinaldo = 50% de la BASE solamente
-  return{total,base,aguinaldo:esAguinaldo,aguinaldoMonto,sueldo:total+base+aguinaldoMonto};
+  return{total,base,baseVigente:vigente,aguinaldo:esAguinaldo,aguinaldoMonto,sueldo:total+base+aguinaldoMonto};
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -2121,8 +2173,11 @@ function App(){
       stockUni[art.nombre]+=Math.max(0,Number(art.cantidad)-stockDisp(c.id,art.nombre,data.ventas));
     }
   }
-  let totalCobUSD=0,totalCostoUSD=0,totalVentaUSD=0,mi30Total=0;
+  let totalCobUSD=0,totalCostoUSD=0,totalVentaUSD=0;
+  let mi30Margen=0,mi30Lote=0,loteFacturado=0;
   const tcForCalc=blue||1450;
+  const _lote=data.loteCompensacion||null;
+  const _lotePct=_lote?Number(_lote.pct||LOTE_PCT):LOTE_PCT;
   for(const c of data.contenedores){
     const costo=c.costoTotal||0;
     const ventasCont=(data.ventas||[]).filter(v=>v.contId===c.id);
@@ -2131,10 +2186,18 @@ function App(){
     totalCostoUSD+=costo;
     totalVentaUSD+=facturadoCont;
     totalCobUSD+=cobradoCont;
-    // Mi30 se calcula POR CONTENEDOR: solo suma si ese cont está en ganancia
-    const gananciaCont=Math.max(0,facturadoCont-costo);
-    mi30Total+=gananciaCont*0.3;
+    // Las ventas del lote salen del calculo por margen: si entraran en los dos
+    // lados, la misma venta se cobraria dos veces.
+    const vLote=_lote?ventasCont.filter(v=>ventaDeLote(_lote,v)):[];
+    const vResto=_lote?ventasCont.filter(v=>!ventaDeLote(_lote,v)):ventasCont;
+    const factLote=vLote.reduce((a,v)=>a+ventaUSD(v,tcForCalc),0);
+    loteFacturado+=factLote;
+    mi30Lote+=factLote*_lotePct;
+    // Mi30 por margen se calcula POR CONTENEDOR: solo suma si está en ganancia
+    const factResto=vResto.reduce((a,v)=>a+ventaUSD(v,tcForCalc),0);
+    mi30Margen+=Math.max(0,factResto-costo)*0.3;
   }
+  const mi30Total=mi30Margen+mi30Lote;
   // Ventas sin contenedor (edge case)
   const contIds=new Set((data.contenedores||[]).map(c=>c.id));
   const ventasHuerfanas=(data.ventas||[]).filter(v=>!contIds.has(v.contId));
@@ -2151,6 +2214,7 @@ function App(){
   const bhTotalAnio=(()=>{
     const despachos=data.bh?.despachos||[];
     const mesHoy=new Date().getMonth();
+    const anioBH=new Date().getFullYear();
     // El sueldo base se devenga TODOS los meses, haya o no despachos.
     // Contar desde el primer mes con actividad hasta el mes actual, sin saltear ninguno.
     const conDesp=despachos.map(d=>d.mes).filter(m=>typeof m==="number");
@@ -2159,12 +2223,12 @@ function App(){
     for(let m=desde;m<=mesHoy;m++)meses.push(m);
     return meses.reduce((a,mes)=>{
       const dm=despachos.filter(d=>d.mes===mes);
-      return a+bhSueldoMes(dm,mes).sueldo;
+      return a+bhSueldoMes(dm,mes,anioBH).sueldo;
     },0);
   })();
   const mesActual=new Date().getMonth();
   const bhDespachosMes=(data.bh?.despachos||[]).filter(d=>d.mes===mesActual);
-  const bhSueldo=bhSueldoMes(bhDespachosMes,mesActual).sueldo;
+  const bhSueldo=bhSueldoMes(bhDespachosMes,mesActual,new Date().getFullYear()).sueldo;
   const bhCobradoTotal=(data.bh?.cobros||[]).reduce((a,c)=>a+Number(c.monto||0),0);
   const bhPendienteCobro=Math.max(0,bhTotalAnio-bhCobradoTotal);
 
@@ -2223,6 +2287,7 @@ function App(){
     {id:"dashboard",icon:"🏠",label:"Inicio"},
     {id:"supercoating",icon:"📦",label:"S.Coating"},
     {id:"bhtrade",icon:"🚢",label:"BH Trade"},
+    {id:"kiab",icon:"⚓",label:"KIAB"},
     {id:"dj",icon:"🎵",label:"DJ"},
     {id:"finanzas",icon:"💰",label:"Finanzas"},
   ];
@@ -2538,7 +2603,7 @@ function App(){
             {view==="ventas"&&<VentasView data={data} save={save} showToast={showToast}/>}
             {view==="cuentas"&&<CuentasView data={data} save={save} showToast={showToast}/>}
             {view==="extracto"&&<ExtractoView data={data}/>}
-            {view==="mi30"&&<Mi30View data={data} save={save} showToast={showToast} mi30Total={mi30Total} totalRetirado={totalRetirado} pendienteRetiro={pendienteRetiro} blue={blue}/>}
+            {view==="mi30"&&<Mi30View data={data} save={save} showToast={showToast} mi30Total={mi30Total} mi30Margen={mi30Margen} mi30Lote={mi30Lote} loteFacturado={loteFacturado} totalRetirado={totalRetirado} pendienteRetiro={pendienteRetiro} blue={blue}/>}
             {view==="despachos"&&<DespachosView data={data} save={save} showToast={showToast}/>}
             {view==="reportes"&&<ReportesView data={data} save={save} showToast={showToast} blue={blue}/>}
           </>
@@ -2546,6 +2611,7 @@ function App(){
 
         {/* BH TRADE */}
         {modulo==="bhtrade"&&<BHTradeView data={data} save={save} showToast={showToast} blue={blue}/>}
+        {modulo==="kiab"&&<KIABView data={data} save={save} showToast={showToast} blue={blue}/>}
 
         {/* DJ */}
         {modulo==="dj"&&<DJView data={data} save={save} showToast={showToast}/>}
@@ -3556,6 +3622,7 @@ function SearchModal({data,onClose,goModulo,setView,save,showToast}){
   const QUICK=[
     {icon:"📦",label:"Super Coating",action:()=>{goModulo("supercoating");onClose();}},
     {icon:"🚢",label:"BH Trade",action:()=>{goModulo("bhtrade");onClose();}},
+    {icon:"⚓",label:"KIAB",action:()=>{goModulo("kiab");onClose();}},
     {icon:"🎵",label:"DJ",action:()=>{goModulo("dj");onClose();}},
     {icon:"💰",label:"Finanzas",action:()=>{goModulo("finanzas");onClose();}},
     {icon:"💾",label:"Backup JSON",action:()=>{
@@ -4556,6 +4623,7 @@ function DashboardCentral({data,save,showToast,blue,onOpenDeudas,mi30Total,pendi
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:8}}>
         {[
           {mod:"supercoating",icon:"📦",title:"Super Coating",desc:"Contenedores, ventas, mi 30%"},
+          {mod:"kiab",icon:"⚓",title:"KIAB",desc:"Temporada, gastos, tu 20%"},
           {mod:"bhtrade",icon:"🚢",title:"BH Trade",desc:"Despachos y cobros"},
           {mod:"dj",icon:"🎵",title:"DJ",desc:"Eventos, señas y ganancias"},
           {mod:"finanzas",icon:"💰",title:"Finanzas",desc:"Gastos, presupuesto y proyección"},
@@ -4576,6 +4644,381 @@ function DashboardCentral({data,save,showToast,blue,onOpenDeudas,mi30Total,pendi
 // ══════════════════════════════════════════════════════════════════════════
 // BH TRADE
 // ══════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════
+// KIAB · temporada con 20% de la ganancia
+// ═══════════════════════════════════════════════════════════════════════
+// Esquema desde dic-2026: Eliel se queda con el 20% de la ganancia de la
+// operacion, donde ganancia = cobros de clientes - (FOB + oficializacion +
+// gastos operativos + gastos de oficina). Va retirando a cuenta durante la
+// temporada y al cierre se liquida la diferencia.
+//
+// MONEDAS: cada movimiento se guarda en su moneda original junto con el TC
+// usado ESE DIA, y el libro se lleva en USD. Si se llevara en pesos, cinco
+// meses de inflacion distorsionan el resultado y el 20% sale cualquier cosa.
+const KIAB_PCT_DEFAULT=0.20;
+const KIAB_TIPOS=["FOB","Oficialización","Flete","Operativo","Oficina","Otro"];
+
+function kiabUSD(m){
+  // montoUSD se congela al cargar el movimiento; el fallback es por si algun
+  // registro viejo no lo tiene.
+  const u=Number(m&&m.montoUSD);
+  if(isFinite(u)&&u!==0)return u;
+  const monto=Number((m&&m.monto)||0);
+  if(!monto)return 0;
+  if((m&&m.moneda)==="USD")return monto;
+  const tc=Number((m&&m.tc)||0);
+  return tc>0?monto/tc:0;
+}
+function kiabTemporadas(data){ return (data&&data.kiab&&data.kiab.temporadas)||[]; }
+function kiabMovs(data,clave,tempId){
+  const l=(data&&data.kiab&&data.kiab[clave])||[];
+  return tempId?l.filter(m=>m.temporadaId===tempId):l;
+}
+// Liquidacion de una temporada, toda en USD.
+function kiabLiquidar(data,temp){
+  if(!temp)return null;
+  const costos=kiabMovs(data,"costos",temp.id);
+  const cobros=kiabMovs(data,"cobros",temp.id);
+  const retiros=kiabMovs(data,"retiros",temp.id);
+  const costosUSD=costos.reduce((a,m)=>a+kiabUSD(m),0);
+  const cobrosUSD=cobros.reduce((a,m)=>a+kiabUSD(m),0);
+  const retiradoUSD=retiros.reduce((a,m)=>a+kiabUSD(m),0);
+  const ganancia=cobrosUSD-costosUSD;
+  const pct=Number(temp.pct||KIAB_PCT_DEFAULT);
+  const miParte=ganancia*pct;          // puede dar negativo: es el riesgo real
+  const saldo=miParte-retiradoUSD;     // >0 le deben a Eliel · <0 debe el
+  const porTipo={};
+  for(const t of KIAB_TIPOS)porTipo[t]=0;
+  for(const m of costos){const t=KIAB_TIPOS.includes(m.tipo)?m.tipo:"Otro";porTipo[t]+=kiabUSD(m);}
+  return {costosUSD,cobrosUSD,retiradoUSD,ganancia,pct,miParte,saldo,porTipo,
+          nCostos:costos.length,nCobros:cobros.length,nRetiros:retiros.length};
+}
+
+function KIABView({data,save,showToast,blue}){
+  const temporadas=kiabTemporadas(data);
+  const [tempSel,setTempSel]=useState(null);
+  const [tab,setTab]=useState("resumen");
+  const [modal,setModal]=useState(null);   // "costo" | "cobro" | "retiro" | "temporada"
+  const tcHoy=Math.round(blue||1450);
+
+  const temp=useMemo(()=>{
+    if(!temporadas.length)return null;
+    return temporadas.find(t=>t.id===tempSel)
+        || temporadas.find(t=>t.estado!=="cerrada")
+        || temporadas[temporadas.length-1];
+  },[temporadas,tempSel]);
+  const liq=useMemo(()=>kiabLiquidar(data,temp),[data,temp]);
+
+  const wKiab=(fn)=>save(prev=>{
+    const k=prev.kiab||{temporadas:[],costos:[],cobros:[],retiros:[]};
+    return {...prev,kiab:fn({temporadas:k.temporadas||[],costos:k.costos||[],
+                             cobros:k.cobros||[],retiros:k.retiros||[]})};
+  });
+
+  const crearTemporada=f=>{
+    const t={id:Date.now().toString(),nombre:f.nombre,desde:f.desde,hasta:f.hasta,
+             pct:Number(f.pct)/100,estado:"abierta",creada:new Date().toISOString()};
+    wKiab(k=>({...k,temporadas:[...k.temporadas,t]}));
+    setTempSel(t.id);setModal(null);showToast("Temporada creada");
+  };
+  const addMov=(clave,f)=>{
+    if(!temp){showToast("Creá una temporada primero");return;}
+    const monto=Number(f.monto||0);
+    if(!monto){showToast("Falta el monto");return;}
+    const tc=Number(f.tc||tcHoy);
+    const mov={id:Date.now().toString(),temporadaId:temp.id,fecha:f.fecha,
+      concepto:f.concepto||"",monto,moneda:f.moneda,tc,
+      montoUSD:f.moneda==="USD"?monto:(tc>0?monto/tc:0)};
+    if(clave==="costos")mov.tipo=f.tipo||"Otro";
+    if(clave==="cobros")mov.cliente=f.concepto||"";
+    wKiab(k=>({...k,[clave]:[...k[clave],mov]}));
+    setModal(null);
+    showToast(clave==="costos"?"Gasto cargado":clave==="cobros"?"Cobro cargado":"Retiro cargado");
+  };
+  const borrarMov=(clave,id)=>{
+    if(!window.confirm("¿Eliminar este movimiento?"))return;
+    wKiab(k=>({...k,[clave]:k[clave].filter(m=>m.id!==id)}));
+    showToast("Eliminado");
+  };
+  const cerrarTemporada=()=>{
+    if(!temp||!liq)return;
+    const txt=liq.saldo>=0
+      ? "Al cierre te quedan por cobrar "+fmtUSD(liq.saldo)+"."
+      : "Al cierre le debés "+fmtUSD(Math.abs(liq.saldo))+" a Oni.";
+    if(!window.confirm("Cerrar «"+temp.nombre+"»\n\n"+txt+"\n\nSe puede reabrir después. ¿Cerrar?"))return;
+    wKiab(k=>({...k,temporadas:k.temporadas.map(t=>t.id===temp.id?{...t,estado:"cerrada",cerrada:new Date().toISOString()}:t)}));
+    showToast("Temporada cerrada");
+  };
+  const reabrir=()=>wKiab(k=>({...k,temporadas:k.temporadas.map(t=>t.id===temp.id?{...t,estado:"abierta"}:t)}));
+
+  const MC=({label,value,sub,tone})=>(
+    <div style={{background:tone==="green"?"var(--bg-tint-green)":tone==="red"?"var(--bg-tint-red)":tone==="blue"?"var(--bg-tint-blue)":"rgba(120,120,128,0.10)",
+      border:"0.5px solid "+(tone==="green"?"var(--border-success)":tone==="red"?"var(--border-danger)":tone==="blue"?"var(--color-border-info)":"var(--glass-border)"),
+      borderRadius:"var(--r-lg)",padding:"14px 16px",
+      backdropFilter:"blur(12px)",WebkitBackdropFilter:"blur(12px)",boxShadow:"var(--glass-shadow-sm)"}}>
+      <div style={{fontSize:10,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em",
+        color:tone==="green"?"var(--text-success)":tone==="red"?"var(--text-danger)":tone==="blue"?"var(--text-info)":"var(--text-secondary)",
+        marginBottom:6}}>{label}</div>
+      <div style={{fontSize:20,fontWeight:700,letterSpacing:"-.02em",
+        color:tone==="green"?"var(--text-success)":tone==="red"?"var(--text-danger)":"var(--text-primary)"}}>{value}</div>
+      {sub&&<div style={{fontSize:11,color:"var(--text-secondary)",marginTop:3}}>{sub}</div>}
+    </div>
+  );
+
+  // ── sin temporadas todavía ──
+  if(!temporadas.length){
+    return (
+      <div>
+        <h2 style={{fontSize:22,fontWeight:700,letterSpacing:"-.02em",margin:"0 0 6px"}}>KIAB</h2>
+        <p style={{fontSize:13,color:"var(--text-secondary)",margin:"0 0 20px",maxWidth:"58ch"}}>
+          Cada temporada lleva su propio resultado: cobros de clientes menos todos los gastos
+          (FOB, oficialización, operativos y oficina). De esa ganancia sale tu porcentaje,
+          y los retiros que vayas haciendo se descuentan de ahí.
+        </p>
+        <button onClick={()=>setModal("temporada")} style={{fontSize:14,fontWeight:600,padding:"11px 22px",
+          borderRadius:"var(--r-pill)",border:"none",background:"var(--text-info)",color:"#fff",cursor:"pointer"}}>
+          Crear primera temporada
+        </button>
+        {modal==="temporada"&&<KIABModalTemporada tcHoy={tcHoy} onSave={crearTemporada} onClose={()=>setModal(null)}/>}
+      </div>
+    );
+  }
+
+  const listaTab=tab==="costos"?"costos":tab==="cobros"?"cobros":tab==="retiros"?"retiros":null;
+  const movs=listaTab?[...kiabMovs(data,listaTab,temp.id)].sort((a,b)=>String(b.fecha||"").localeCompare(String(a.fecha||""))||String(b.id).localeCompare(String(a.id))):[];
+
+  return(
+    <div>
+      {/* encabezado */}
+      <div style={{display:"flex",alignItems:"flex-start",justifyContent:"space-between",gap:12,flexWrap:"wrap",marginBottom:16}}>
+        <div>
+          <h2 style={{fontSize:22,fontWeight:700,letterSpacing:"-.02em",margin:"0 0 4px"}}>
+            KIAB <span style={{fontSize:13,fontWeight:500,color:"var(--text-secondary)"}}>· {temp.nombre}</span>
+          </h2>
+          <div style={{fontSize:12,color:"var(--text-secondary)"}}>
+            {temp.desde}{temp.hasta?" → "+temp.hasta:" → sin fecha de cierre"} · tu {Math.round((temp.pct||KIAB_PCT_DEFAULT)*100)}% de la ganancia
+            {temp.estado==="cerrada"&&<span style={{color:"var(--text-warning)",fontWeight:600}}> · CERRADA</span>}
+          </div>
+        </div>
+        <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+          {temporadas.length>1&&(
+            <select value={temp.id} onChange={e=>setTempSel(e.target.value)}
+              style={{fontSize:12,padding:"7px 10px",borderRadius:"var(--r-md)",border:"0.5px solid var(--glass-border)"}}>
+              {temporadas.map(t=><option key={t.id} value={t.id}>{t.nombre}</option>)}
+            </select>
+          )}
+          <button onClick={()=>setModal("temporada")} style={{fontSize:12,padding:"7px 13px",borderRadius:"var(--r-pill)",
+            border:"0.5px solid var(--glass-border)",background:"none",color:"var(--text-primary)",cursor:"pointer"}}>+ Temporada</button>
+        </div>
+      </div>
+
+      {/* liquidación */}
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:10,marginBottom:14}}>
+        <MC label="Cobrado a clientes" value={fmtUSD(liq.cobrosUSD)} sub={liq.nCobros+" movimiento(s)"}/>
+        <MC label="Gastos totales"     value={fmtUSD(liq.costosUSD)} sub={liq.nCostos+" movimiento(s)"}/>
+        <MC label="Ganancia"           value={fmtUSD(liq.ganancia)} tone={liq.ganancia>=0?"green":"red"}
+            sub={"≈ $"+fmt(Math.round(liq.ganancia*tcHoy))+" al blue de hoy"}/>
+        <MC label={"Tu "+Math.round(liq.pct*100)+"%"} value={fmtUSD(liq.miParte)} tone={liq.miParte>=0?"green":"red"}/>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:10,marginBottom:18}}>
+        <MC label="Ya retiraste" value={fmtUSD(liq.retiradoUSD)} sub={liq.nRetiros+" retiro(s)"} tone="blue"/>
+        <MC label={liq.saldo>=0?"Te queda por cobrar":"Le debés a Oni"}
+            value={fmtUSD(Math.abs(liq.saldo))} tone={liq.saldo>=0?"green":"red"}
+            sub={"≈ $"+fmt(Math.round(Math.abs(liq.saldo)*tcHoy))+" ARS"}/>
+      </div>
+
+      {liq.saldo<0&&temp.estado!=="cerrada"&&(
+        <div style={{background:"var(--bg-tint-red)",border:"0.5px solid var(--border-danger)",
+          borderRadius:"var(--r-lg)",padding:"12px 14px",marginBottom:16,fontSize:12,color:"var(--text-danger)"}}>
+          Retiraste {fmtUSD(liq.retiradoUSD)} y tu parte hasta hoy es {fmtUSD(liq.miParte)}.
+          Si la temporada cerrara ahora, la diferencia te la reclamarían.
+        </div>
+      )}
+
+      {/* acciones */}
+      {temp.estado!=="cerrada"&&(
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:18}}>
+          <button onClick={()=>setModal("costo")}  style={{fontSize:13,fontWeight:600,padding:"9px 16px",borderRadius:"var(--r-pill)",border:"none",background:"var(--text-danger)",color:"#fff",cursor:"pointer"}}>+ Gasto</button>
+          <button onClick={()=>setModal("cobro")}  style={{fontSize:13,fontWeight:600,padding:"9px 16px",borderRadius:"var(--r-pill)",border:"none",background:"var(--text-success)",color:"#fff",cursor:"pointer"}}>+ Cobro</button>
+          <button onClick={()=>setModal("retiro")} style={{fontSize:13,fontWeight:600,padding:"9px 16px",borderRadius:"var(--r-pill)",border:"none",background:"var(--text-info)",color:"#fff",cursor:"pointer"}}>+ Retiro</button>
+          <button onClick={cerrarTemporada} style={{fontSize:13,padding:"9px 16px",borderRadius:"var(--r-pill)",border:"0.5px solid var(--glass-border)",background:"none",color:"var(--text-primary)",cursor:"pointer"}}>Cerrar temporada</button>
+        </div>
+      )}
+      {temp.estado==="cerrada"&&(
+        <button onClick={reabrir} style={{fontSize:13,padding:"9px 16px",borderRadius:"var(--r-pill)",border:"0.5px solid var(--glass-border)",background:"none",color:"var(--text-primary)",cursor:"pointer",marginBottom:18}}>Reabrir temporada</button>
+      )}
+
+      {/* pestañas */}
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:14}}>
+        {[["resumen","Resumen"],["costos","Gastos"],["cobros","Cobros"],["retiros","Retiros"]].map(([id,label])=>(
+          <button key={id} onClick={()=>setTab(id)} style={{fontSize:13,padding:"7px 15px",borderRadius:"var(--r-pill)",
+            border:tab===id?"none":"0.5px solid var(--glass-border)",cursor:"pointer",
+            background:tab===id?"var(--text-primary)":"none",
+            color:tab===id?"var(--bg-input)":"var(--text-primary)",
+            fontWeight:tab===id?600:400}}>{label}</button>
+        ))}
+      </div>
+
+      {tab==="resumen"&&(
+        <div style={{background:"rgba(120,120,128,0.10)",border:"0.5px solid var(--glass-border)",
+          borderRadius:"var(--r-lg)",padding:16,backdropFilter:"blur(12px)",WebkitBackdropFilter:"blur(12px)"}}>
+          <div style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em",color:"var(--text-secondary)",marginBottom:12}}>Gastos por tipo</div>
+          {liq.costosUSD===0
+            ? <div style={{fontSize:13,color:"var(--text-secondary)"}}>Todavía no cargaste gastos.</div>
+            : KIAB_TIPOS.filter(t=>liq.porTipo[t]>0).map(t=>(
+                <div key={t} style={{marginBottom:10}}>
+                  <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:4}}>
+                    <span>{t}</span>
+                    <span style={{fontVariantNumeric:"tabular-nums",color:"var(--text-secondary)"}}>
+                      {fmtUSD(liq.porTipo[t])} · {Math.round(liq.porTipo[t]/liq.costosUSD*100)}%
+                    </span>
+                  </div>
+                  <div style={{height:5,borderRadius:3,background:"rgba(120,120,128,0.18)",overflow:"hidden"}}>
+                    <div style={{height:"100%",width:(liq.porTipo[t]/liq.costosUSD*100)+"%",background:"var(--text-danger)",borderRadius:3}}/>
+                  </div>
+                </div>
+              ))}
+          <div style={{marginTop:16,paddingTop:14,borderTop:"0.5px solid var(--glass-border)",fontSize:12,color:"var(--text-secondary)",lineHeight:1.6}}>
+            Cobros {fmtUSD(liq.cobrosUSD)} − gastos {fmtUSD(liq.costosUSD)} = ganancia <b style={{color:liq.ganancia>=0?"var(--text-success)":"var(--text-danger)"}}>{fmtUSD(liq.ganancia)}</b>.
+            Tu {Math.round(liq.pct*100)}%: <b style={{color:"var(--text-primary)"}}>{fmtUSD(liq.miParte)}</b>.
+            Menos {fmtUSD(liq.retiradoUSD)} retirados → <b style={{color:liq.saldo>=0?"var(--text-success)":"var(--text-danger)"}}>{fmtUSD(liq.saldo)}</b>.
+            <div style={{marginTop:8,opacity:.8}}>Cada movimiento se convirtió a dólares con la cotización del día en que lo cargaste.</div>
+          </div>
+        </div>
+      )}
+
+      {listaTab&&(
+        <div>
+          {!movs.length&&<div style={{fontSize:13,color:"var(--text-secondary)",padding:"18px 0"}}>Sin movimientos todavía.</div>}
+          {movs.map(m=>(
+            <div key={m.id} style={{display:"flex",alignItems:"center",gap:10,padding:"11px 13px",marginBottom:7,
+              background:"rgba(120,120,128,0.08)",border:"0.5px solid var(--glass-border)",borderRadius:"var(--r-md)"}}>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:13,fontWeight:600,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                  {m.concepto||m.cliente||m.tipo||"—"}
+                </div>
+                <div style={{fontSize:11,color:"var(--text-secondary)",marginTop:2}}>
+                  {m.fecha}{m.tipo?" · "+m.tipo:""}{m.moneda==="ARS"?" · TC $"+fmt(m.tc):""}
+                </div>
+              </div>
+              <div style={{textAlign:"right",whiteSpace:"nowrap"}}>
+                <div style={{fontSize:13,fontWeight:600,fontVariantNumeric:"tabular-nums"}}>
+                  {m.moneda==="USD"?fmtUSD(m.monto):"$"+fmt(m.monto)}
+                </div>
+                <div style={{fontSize:11,color:"var(--text-secondary)"}}>{fmtUSD(kiabUSD(m))}</div>
+              </div>
+              {temp.estado!=="cerrada"&&(
+                <button onClick={()=>borrarMov(listaTab,m.id)} style={{background:"none",border:"none",
+                  color:"var(--text-secondary)",cursor:"pointer",fontSize:16,padding:"0 2px"}}>×</button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {modal==="temporada"&&<KIABModalTemporada tcHoy={tcHoy} onSave={crearTemporada} onClose={()=>setModal(null)}/>}
+      {(modal==="costo"||modal==="cobro"||modal==="retiro")&&(
+        <KIABModalMov kind={modal} tcHoy={tcHoy}
+          onSave={f=>addMov(modal==="costo"?"costos":modal==="cobro"?"cobros":"retiros",f)}
+          onClose={()=>setModal(null)}/>
+      )}
+    </div>
+  );
+}
+
+function KIABShell({onClose,title,children,onSave,saveLabel}){
+  return (
+    <div onClick={onClose} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",
+      backdropFilter:"blur(6px)",WebkitBackdropFilter:"blur(6px)",zIndex:9000,
+      display:"flex",alignItems:"center",justifyContent:"center",padding:"1rem"}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:"var(--bg-elevated)",
+        border:"0.5px solid var(--glass-border)",borderRadius:"var(--r-xl)",padding:20,
+        width:"100%",maxWidth:420,maxHeight:"85vh",overflowY:"auto",boxShadow:"var(--glass-shadow)"}}>
+        <div style={{fontSize:17,fontWeight:700,letterSpacing:"-.01em",marginBottom:16}}>{title}</div>
+        {children}
+        <div style={{display:"flex",gap:8,marginTop:18}}>
+          <button onClick={onClose} style={{flex:1,fontSize:14,padding:"11px",borderRadius:"var(--r-pill)",
+            border:"0.5px solid var(--glass-border)",background:"none",color:"var(--text-primary)",cursor:"pointer"}}>Cancelar</button>
+          <button onClick={onSave} style={{flex:1,fontSize:14,fontWeight:600,padding:"11px",borderRadius:"var(--r-pill)",
+            border:"none",background:"var(--text-info)",color:"#fff",cursor:"pointer"}}>{saveLabel||"Guardar"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const kiabInput={width:"100%",padding:"10px 12px",fontSize:14,borderRadius:"var(--r-md)",
+  border:"0.5px solid var(--glass-border)",background:"var(--bg-input)",color:"var(--text-primary)",marginBottom:11};
+const kiabLabel={fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:".05em",
+  color:"var(--text-secondary)",display:"block",marginBottom:5};
+
+function KIABModalTemporada({onSave,onClose,tcHoy}){
+  const [f,setF]=useState({nombre:"Invierno 2027",desde:hoy(),hasta:"",pct:"20"});
+  return (
+    <KIABShell title="Nueva temporada" onClose={onClose} saveLabel="Crear"
+      onSave={()=>{ if(!f.nombre.trim()){alert("Poné un nombre");return;} onSave(f); }}>
+      <label style={kiabLabel}>Nombre</label>
+      <input value={f.nombre} onChange={e=>setF({...f,nombre:e.target.value})} style={kiabInput}/>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+        <div><label style={kiabLabel}>Desde</label>
+          <input type="date" value={f.desde} onChange={e=>setF({...f,desde:e.target.value})} style={kiabInput}/></div>
+        <div><label style={kiabLabel}>Hasta</label>
+          <input type="date" value={f.hasta} onChange={e=>setF({...f,hasta:e.target.value})} style={kiabInput}/></div>
+      </div>
+      <label style={kiabLabel}>Tu porcentaje de la ganancia</label>
+      <input type="number" value={f.pct} onChange={e=>setF({...f,pct:e.target.value})} style={kiabInput}/>
+    </KIABShell>
+  );
+}
+
+function KIABModalMov({kind,onSave,onClose,tcHoy}){
+  const titulo=kind==="costo"?"Cargar gasto":kind==="cobro"?"Cargar cobro de cliente":"Registrar retiro";
+  const etiqueta=kind==="costo"?"Concepto":kind==="cobro"?"Cliente":"Nota";
+  const [f,setF]=useState({fecha:hoy(),concepto:"",monto:"",moneda:"ARS",tc:String(tcHoy),tipo:"Oficina"});
+  const enUSD=f.monto?(f.moneda==="USD"?Number(f.monto):Number(f.monto)/Number(f.tc||tcHoy)):0;
+  return (
+    <KIABShell title={titulo} onClose={onClose} onSave={()=>onSave(f)}>
+      {kind==="costo"&&(
+        <>
+          <label style={kiabLabel}>Tipo</label>
+          <select value={f.tipo} onChange={e=>setF({...f,tipo:e.target.value})} style={kiabInput}>
+            {KIAB_TIPOS.map(t=><option key={t} value={t}>{t}</option>)}
+          </select>
+        </>
+      )}
+      <label style={kiabLabel}>{etiqueta}</label>
+      <input value={f.concepto} onChange={e=>setF({...f,concepto:e.target.value})} style={kiabInput}
+        placeholder={kind==="costo"?"Alquiler diciembre":kind==="cobro"?"Nombre del cliente":"Retiro para gastos"}/>
+      <label style={kiabLabel}>Fecha</label>
+      <input type="date" value={f.fecha} onChange={e=>setF({...f,fecha:e.target.value})} style={kiabInput}/>
+      <label style={kiabLabel}>Moneda</label>
+      <div style={{display:"flex",gap:8,marginBottom:11}}>
+        {["ARS","USD"].map(m=>(
+          <button key={m} onClick={()=>setF({...f,moneda:m})} style={{flex:1,fontSize:14,padding:"9px",
+            borderRadius:"var(--r-pill)",cursor:"pointer",fontWeight:f.moneda===m?600:400,
+            border:f.moneda===m?"none":"0.5px solid var(--glass-border)",
+            background:f.moneda===m?"var(--text-primary)":"none",
+            color:f.moneda===m?"var(--bg-input)":"var(--text-primary)"}}>{m}</button>
+        ))}
+      </div>
+      <label style={kiabLabel}>Monto</label>
+      <input type="number" value={f.monto} onChange={e=>setF({...f,monto:e.target.value})} style={kiabInput} placeholder="0"/>
+      {f.moneda==="ARS"&&(
+        <>
+          <label style={kiabLabel}>Cotización del día</label>
+          <input type="number" value={f.tc} onChange={e=>setF({...f,tc:e.target.value})} style={kiabInput}/>
+        </>
+      )}
+      {enUSD>0&&(
+        <div style={{fontSize:12,color:"var(--text-secondary)",marginTop:-4}}>
+          Entra al libro como <b style={{color:"var(--text-primary)"}}>{fmtUSD(enUSD)}</b>
+          {f.moneda==="ARS"?" al TC de hoy. Esa cotización queda fija para siempre en este movimiento.":"."}
+        </div>
+      )}
+    </KIABShell>
+  );
+}
+
 function BHTradeView({data,save,showToast,blue}){
   const [mesActivo,setMesActivo]=useState(new Date().getMonth());
   const [form,setForm]=useState({exp:"",fecha:hoy(),cotiz:blue?String(Math.round(blue)):"",usd:"300"});
@@ -4622,20 +5065,21 @@ function BHTradeView({data,save,showToast,blue}){
     for(let m=desde;m<=hasta;m++)out.push(m);
     return out;
   })();
+  const anioBH=new Date().getFullYear();
   // Devengado: la base de $160.000 corre solo hasta el mes actual. Un despacho
   // fechado mas adelante suma su importe, pero no devenga sueldo de un mes que
   // todavia no paso.
   const bhTotalAnio=mesesMostrar.reduce((a,mes)=>{
     const dm=despachos.filter(d=>d.mes===mes);
     return a + (mes<=mesHoy
-      ? bhSueldoMes(dm,mes).sueldo
+      ? bhSueldoMes(dm,mes,anioBH).sueldo
       : dm.reduce((x,d)=>x+Number(d.total||0),0));
   },0);
   const despMes=[...despachos.filter(d=>d.mes===mesActivo)].sort((a,b)=>String(b.id||"").localeCompare(String(a.id||"")));
   // Alarma: si algun despacho no cae en ninguna pestaña, se avisa en pantalla
   // en lugar de desaparecer sin dejar rastro.
   const huerfanos=despachos.filter(d=>!mesesMostrar.includes(d.mes));
-  const s=bhSueldoMes(despMes,mesActivo);
+  const s=bhSueldoMes(despMes,mesActivo,new Date().getFullYear());
 
   return(
     <div>
@@ -9051,7 +9495,7 @@ function ExtractoView({data}){
   </div>);
 }
 
-function Mi30View({data,save,showToast,mi30Total,totalRetirado,pendienteRetiro,blue}){
+function Mi30View({data,save,showToast,mi30Total,mi30Margen,mi30Lote,loteFacturado,totalRetirado,pendienteRetiro,blue}){
   const [form,setForm]=useState({moneda:"ARS",monto:"",tcRetiro:blue?String(Math.round(blue)):"1450",nota:"",fecha:hoy()});
   const tcActual=blue||1450;
 
@@ -9062,6 +9506,43 @@ function Mi30View({data,save,showToast,mi30Total,totalRetirado,pendienteRetiro,b
     setForm({moneda:"ARS",monto:"",tcRetiro:String(Math.round(tcActual)),nota:"",fecha:hoy()});
     showToast("Retiro registrado");
   };
+
+  // ── LOTE DE COMPENSACIÓN ──
+  const lote=data.loteCompensacion||null;
+  const [verLote,setVerLote]=useState(false);
+  const [corteForm,setCorteForm]=useState(hoy());
+  const previa=useMemo(()=>lote?null:armarLoteCompensacion(data,corteForm),[data,corteForm,lote]);
+  const crearLote=()=>{
+    const l=armarLoteCompensacion(data,corteForm);
+    if(!l.items.length){showToast("No hay papel con stock a esa fecha");return;}
+    const unid=l.items.reduce((a,i)=>a+i.cantidad,0);
+    if(!window.confirm(
+      "Se va a congelar el lote de compensación al "+corteForm+":\n\n"
+      +"  • "+l.items.length+" artículo(s) de papel\n"
+      +"  • "+unid.toLocaleString("es-AR")+" unidades\n\n"
+      +"Desde esa fecha, cada venta de ese papel liquida el 30% del total facturado "
+      +"en lugar del 30% del margen. La tinta no cambia, y el papel que arribe "
+      +"después tampoco entra.\n\n¿Congelar?"))return;
+    save({...data,loteCompensacion:l});
+    showToast("Lote congelado · "+l.items.length+" artículos");
+  };
+  const borrarLote=()=>{
+    if(!window.confirm("Se elimina el lote y todo vuelve al esquema de 30% sobre el margen. ¿Seguro?"))return;
+    const d={...data}; delete d.loteCompensacion;
+    save(d); showToast("Lote eliminado");
+  };
+  // Lo que queda del lote por vender, con lo ya liquidado.
+  const loteEstado=useMemo(()=>{
+    if(!lote)return null;
+    let vendidas=0,total=0;
+    for(const i of lote.items){
+      total+=i.cantidad;
+      vendidas+=(data.ventas||[])
+        .filter(v=>v.contId===i.contId&&v.articulo===i.articulo&&String(v.fecha||"")>=String(lote.fecha))
+        .reduce((a,v)=>a+Number(v.cantidad||0),0);
+    }
+    return {total,vendidas,restantes:Math.max(0,total-vendidas)};
+  },[data,lote]);
 
   const retiros=[...(data.retiros||[])].sort((a,b)=>new Date(b.fecha)-new Date(a.fecha)||(b.id||"").localeCompare(a.id||""));
   const montoEnUSD=form.monto?form.moneda==="USD"?Number(form.monto):Number(form.monto)/Number(form.tcRetiro||tcActual):0;
@@ -9091,7 +9572,7 @@ function Mi30View({data,save,showToast,mi30Total,totalRetirado,pendienteRetiro,b
 
       {/* Main metrics */}
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:"1rem"}}>
-        <MC label="30% total devengado"  value={fmtUSD(mi30Total)}/>
+        <MC label="30% total devengado"  value={fmtUSD(mi30Total)} sub={lote?"margen "+fmtUSD(mi30Margen)+" + lote "+fmtUSD(mi30Lote):undefined}/>
         <MC label="Ya retirado"          value={fmtUSD(totalRetirado)}/>
         <MC label="Pendiente de cobrar"  value={"$"+fmt(Math.round(pendienteRetiro*tcActual))+" ARS"}  green={pendienteRetiro>0}
             sub={fmtUSD(pendienteRetiro)}/>
@@ -9120,6 +9601,84 @@ function Mi30View({data,save,showToast,mi30Total,totalRetirado,pendienteRetiro,b
           </div>
         </div>
       )}
+
+      {/* LOTE DE COMPENSACIÓN · 30% sobre la venta */}
+      <div style={{background:"rgba(120,120,128,0.10)",border:"0.5px solid var(--glass-border)",
+        borderRadius:"var(--r-lg)",padding:"16px",marginBottom:"1rem",
+        backdropFilter:"blur(12px)",WebkitBackdropFilter:"blur(12px)",boxShadow:"var(--glass-shadow-sm)"}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap",marginBottom:lote?12:10}}>
+          <div>
+            <div style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:".06em",color:"var(--text-secondary)"}}>
+              Compensación papel · 30% sobre la venta
+            </div>
+            <div style={{fontSize:11,color:"var(--text-secondary)",marginTop:3}}>
+              {lote
+                ? "Congelado al "+lote.fecha+" · "+lote.items.length+" artículo(s)"
+                : "Papel con stock físico a la fecha de corte. La tinta no entra, ni lo que arribe después."}
+            </div>
+          </div>
+          {lote
+            ? <div style={{display:"flex",gap:6}}>
+                <button onClick={()=>setVerLote(v=>!v)} style={{fontSize:12,padding:"6px 12px",borderRadius:"var(--r-pill)",
+                  border:"0.5px solid var(--glass-border)",background:"none",color:"var(--text-primary)",cursor:"pointer"}}>
+                  {verLote?"Ocultar":"Ver detalle"}
+                </button>
+                <button onClick={borrarLote} style={{fontSize:12,padding:"6px 12px",borderRadius:"var(--r-pill)",
+                  border:"0.5px solid var(--border-danger)",background:"none",color:"var(--text-danger)",cursor:"pointer"}}>
+                  Eliminar
+                </button>
+              </div>
+            : <div style={{display:"flex",gap:6,alignItems:"center"}}>
+                <input type="date" value={corteForm} onChange={e=>setCorteForm(e.target.value)}
+                  style={{fontSize:12,padding:"6px 10px",borderRadius:"var(--r-md)",border:"0.5px solid var(--glass-border)"}}/>
+                <button onClick={crearLote} style={{fontSize:12,fontWeight:600,padding:"7px 14px",borderRadius:"var(--r-pill)",
+                  border:"none",background:"var(--text-success)",color:"#fff",cursor:"pointer"}}>
+                  Congelar lote
+                </button>
+              </div>}
+        </div>
+
+        {!lote&&previa&&(
+          <div style={{fontSize:12,color:"var(--text-secondary)"}}>
+            {previa.items.length
+              ? <>Al {corteForm} entrarían <b style={{color:"var(--text-primary)"}}>{previa.items.length}</b> artículo(s) de papel,{" "}
+                 <b style={{color:"var(--text-primary)"}}>{previa.items.reduce((a,i)=>a+i.cantidad,0).toLocaleString("es-AR")}</b> unidades,
+                 de {new Set(previa.items.map(i=>i.contId)).size} contenedor(es).</>
+              : "No hay papel con stock físico a esa fecha."}
+          </div>
+        )}
+
+        {lote&&loteEstado&&(
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(110px,1fr))",gap:10}}>
+            <MC label="Liquidado del lote" value={fmtUSD(mi30Lote)} green={mi30Lote>0}
+                sub={"sobre "+fmtUSD(loteFacturado)+" facturado"}/>
+            <MC label="Unidades vendidas"  value={loteEstado.vendidas.toLocaleString("es-AR")}
+                sub={"de "+loteEstado.total.toLocaleString("es-AR")}/>
+            <MC label="Quedan por vender"  value={loteEstado.restantes.toLocaleString("es-AR")} info sub="unidades"/>
+          </div>
+        )}
+
+        {lote&&verLote&&(
+          <div style={{marginTop:12,maxHeight:260,overflowY:"auto"}}>
+            {lote.items.map((i,k)=>{
+              const vend=(data.ventas||[])
+                .filter(v=>v.contId===i.contId&&v.articulo===i.articulo&&String(v.fecha||"")>=String(lote.fecha))
+                .reduce((a,v)=>a+Number(v.cantidad||0),0);
+              return (
+                <div key={k} style={{display:"flex",justifyContent:"space-between",gap:10,fontSize:12,
+                  padding:"7px 0",borderBottom:"0.5px solid var(--glass-border)"}}>
+                  <span style={{minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                    <b>{i.articulo}</b> <span style={{color:"var(--text-secondary)"}}>· {i.contNombre}</span>
+                  </span>
+                  <span style={{whiteSpace:"nowrap",color:"var(--text-secondary)",fontVariantNumeric:"tabular-nums"}}>
+                    {Math.max(0,i.cantidad-vend).toLocaleString("es-AR")} / {i.cantidad.toLocaleString("es-AR")}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* Registrar retiro */}
       <div style={{background:"var(--bg-card)",backdropFilter:"blur(16px)",WebkitBackdropFilter:"blur(16px)",
